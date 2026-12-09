@@ -3,6 +3,36 @@ from ..models import Inventory, K8sRole, PodWorkload, Principal
 from .oidc_parser import workload_account
 
 TEMPLATE_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"}
+DANGEROUS_CAPABILITIES = frozenset({
+    "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "BPF", "ALL",
+})
+RUNTIME_SOCKET_PATHS = frozenset({
+    "/", "/run", "/var/run",
+    "/run/docker.sock", "/var/run/docker.sock",
+    "/run/containerd", "/var/run/containerd",
+    "/run/containerd/containerd.sock", "/var/run/containerd/containerd.sock",
+    "/run/crio", "/var/run/crio",
+    "/run/crio/crio.sock", "/var/run/crio/crio.sock",
+    "/var/run/cri-dockerd.sock",
+})
+
+
+def _is_runtime_socket_path(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    norm = raw.strip()
+    if norm != "/":
+        norm = norm.rstrip("/")
+    return norm in RUNTIME_SOCKET_PATHS
+
+
+def _has_dangerous_capability(container: dict) -> bool:
+    caps = (container.get("securityContext") or {}).get("capabilities") or {}
+    added = caps.get("add") or []
+    for cap in added:
+        if isinstance(cap, str) and cap.strip().upper().removeprefix("CAP_") in DANGEROUS_CAPABILITIES:
+            return True
+    return False
 
 
 def permits(rule, verb, resource, group=""):
@@ -166,9 +196,25 @@ class KubernetesParser:
             container for field in ("containers", "initContainers", "ephemeralContainers")
             for container in spec.get(field, [])
         ]
+        volumes = spec.get("volumes", [])
         exposures = {
-            "k8s_hostpath": any("hostPath" in volume for volume in spec.get("volumes", [])),
+            "k8s_hostpath": any("hostPath" in volume for volume in volumes),
+            "k8s_runtime_socket": any(
+                "hostPath" in volume and _is_runtime_socket_path((volume.get("hostPath") or {}).get("path"))
+                for volume in volumes
+            ),
             "k8s_privileged": any(c.get("securityContext", {}).get("privileged") is True for c in containers),
+            "k8s_dangerous_cap": any(_has_dangerous_capability(c) for c in containers),
+            "k8s_host_pid": spec.get("hostPID") is True,
+            "k8s_host_network": spec.get("hostNetwork") is True,
+        }
+        exposure_impacts = {
+            "k8s_runtime_socket": 9,
+            "k8s_privileged": 8,
+            "k8s_hostpath": 8,
+            "k8s_dangerous_cap": 8,
+            "k8s_host_pid": 8,
+            "k8s_host_network": 7,
         }
         profile = self.namespace_profiles.get(namespace)
         blocked = profile in {"baseline", "restricted"}
@@ -186,7 +232,9 @@ class KubernetesParser:
             if not detected:
                 continue
             target = self.inventory.add(Principal(
-                id=f"k8s:host:{namespace}:{kind}:{name}", label=f"Host of {namespace}/{name}", impact=8
+                id=f"k8s:host:{namespace}:{kind}:{name}",
+                label=f"Host of {namespace}/{name}",
+                impact=exposure_impacts[rule],
             ))
             # Admission does not evict pods that are already running.
             traversable = kind == "Pod" or not blocked
@@ -248,6 +296,15 @@ class KubernetesParser:
                     target = self.role(kind, namespace, name)
                     self.inventory.link(role, target, f"k8s_{verb}", source, scope=scope,
                                         conditional=True, finding=True)
+
+        if permits(rule, "create", "serviceaccounts/token"):
+            for account in list(self.inventory.nodes.values()):
+                if account.kind != "service_account":
+                    continue
+                namespace, sa_name = account.label.split("/", 1)
+                if scope in {"*", namespace} and (not names or sa_name in names):
+                    self.inventory.link(role, account.id, "k8s_token_create", source,
+                                        scope=namespace, conditional=True, finding=True)
 
         if permits(rule, "impersonate", "serviceaccounts"):
             for account in list(self.inventory.nodes.values()):

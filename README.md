@@ -81,3 +81,11 @@ The two offline fixtures measured 100% combined precision and recall, with
 zero false positives on the hardened fixture. The vulnerable fixture's
 three-edge IAM/RBAC cut left zero high-risk pairs. Reproduction steps and
 measurement scope are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+## v1.1.0 Additions (Container Escape & TokenRequest Paths)
+
+- **`k8s_token_create`:** Detects `Role`/`ClusterRole` grants for `create` on `serviceaccounts/token` (`TokenRequest` API), chaining into IRSA / EKS Pod Identity / GKE Workload Identity / Azure Federated ServiceAccounts and integrating directly into `minimum_cut_set()`.
+- **`k8s_runtime_socket`:** Elevates container runtime socket `hostPath` mounts (`/var/run/docker.sock`, `/run/containerd/containerd.sock`, `/run/crio/crio.sock`, `/var/run/cri-dockerd.sock`, and parent `/var/run`, `/run`, `/`) to impact `9`.
+- **`k8s_dangerous_cap`:** Flags high-risk Linux capabilities (`SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `DAC_READ_SEARCH`, `BPF`, `ALL`) across `containers`, `initContainers`, and `ephemeralContainers` with full PodSecurity Admission (`baseline`/`restricted`) awareness.
+- **`k8s_host_pid` & `k8s_host_network`:** Models `hostPID: true` (impact `8`) and `hostNetwork: true` (impact `7`) escape/network exposures with matching OPA Rego (`opa check --strict`), Kyverno `ClusterPolicy`, and CEL `ValidatingPolicy` (`kyverno apply`) remediations.
+- **Verification:** `118/118` pytest passing (including `opa v1.4.2` & `kyverno v1.17.0` policy validation on labeled `examples/wave6/` and `examples/v110/` vulnerable/hardened corpora; `100.0%` precision/recall, `0` false positives).

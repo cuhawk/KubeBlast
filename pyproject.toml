@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kubeblast"
-version = "0.1.0"
+version = "1.1.0"
 requires-python = ">=3.12"
 description = "Offline cloud and Kubernetes authorization exposure analyzer"
 dependencies = ["pydantic>=2,<3", "PyYAML>=6", "networkx>=3", "Jinja2>=3", "python-hcl2>=7,<8"]

@@ -108,13 +108,26 @@ def kubernetes_controls(findings: list[dict]) -> tuple[str, str]:
     rego = ["package kubeblast", "", "import rego.v1", ""]
     pod_controls = {
         "k8s_hostpath": (
-            {"volumes": [{"X(hostPath)": "null"}]},
+            {"=(volumes)": [{"X(hostPath)": "null"}]},
+            ["some volume in object.get(input.request.object.spec, \"volumes\", [])",
+             '\"hostPath\" in object.keys(volume)'],
+        ),
+        "k8s_runtime_socket": (
+            {"=(volumes)": [{"X(hostPath)": "null"}]},
             ["some volume in object.get(input.request.object.spec, \"volumes\", [])",
              '\"hostPath\" in object.keys(volume)'],
         ),
         "k8s_token_mount": (
             {"automountServiceAccountToken": False},
             ['object.get(input.request.object.spec, "automountServiceAccountToken", true) != false'],
+        ),
+        "k8s_host_pid": (
+            {"=(hostPID)": False},
+            ['object.get(input.request.object.spec, "hostPID", false) == true'],
+        ),
+        "k8s_host_network": (
+            {"=(hostNetwork)": False},
+            ['object.get(input.request.object.spec, "hostNetwork", false) == true'],
         ),
     }
 
@@ -161,6 +174,21 @@ def kubernetes_controls(findings: list[dict]) -> tuple[str, str]:
                     f"some container in object.get(input.request.object.{prefix}, {json.dumps(field)}, [])",
                     'object.get(object.get(container, "securityContext", {}), "privileged", false)',
                 ])
+    if "k8s_dangerous_cap" in kinds:
+        bad_caps = ["SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "BPF", "ALL"]
+        for field in ("containers", "initContainers", "ephemeralContainers"):
+            add(f"dangerous-cap-pod-{field.lower()}", ["Pod"], {"foreach": [{
+                "list": f"request.object.spec.{field} || `[]`",
+                "deny": {"conditions": {"all": [{
+                    "key": "{{ element.securityContext.capabilities.add || `[]` }}",
+                    "operator": "AnyIn",
+                    "value": bad_caps,
+                }]}},
+            }]}, [
+                f"some container in object.get(input.request.object.spec, {json.dumps(field)}, [])",
+                'some cap in object.get(object.get(object.get(container, "securityContext", {}), "capabilities", {}), "add", [])',
+                f"cap in {json.dumps(bad_caps)}",
+            ])
     if "k8s_binding" in kinds:
         add("cluster-admin-binding", ["ClusterRoleBinding"], {
             "deny": {"conditions": {"all": [{
@@ -171,6 +199,7 @@ def kubernetes_controls(findings: list[dict]) -> tuple[str, str]:
         "k8s_bind": ("bind", ["roles", "clusterroles"]),
         "k8s_escalate": ("escalate", ["roles", "clusterroles"]),
         "k8s_impersonate": ("impersonate", ["serviceaccounts", "users", "groups"]),
+        "k8s_token_create": ("create", ["serviceaccounts/token", "*/token"]),
         "k8s_exec": ("create", ["pods/exec", "*/exec"]),
         "k8s_node_proxy": ("get", ["nodes/proxy", "*/proxy"]),
     }
@@ -235,7 +264,7 @@ def minimum_cut_set(report: dict, minimum_impact: int = 7) -> dict:
         if edge["rule"].startswith(("aws_", "github_", "gcp_", "azure_"))
         or edge["rule"] in {
             "k8s_binding", "k8s_bind", "k8s_escalate", "k8s_impersonate",
-            "k8s_exec", "k8s_workload_write", "k8s_node_proxy",
+            "k8s_token_create", "k8s_exec", "k8s_workload_write", "k8s_node_proxy",
         }
     }
     outgoing = defaultdict(list)
@@ -325,10 +354,22 @@ def validating_policy(findings: list[dict]) -> str:
             spec = validate["pattern"]["spec"]
             if "volumes" in spec:
                 return "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+            if "=(hostPID)" in spec:
+                return "!has(object.spec.hostPID) || !object.spec.hostPID"
+            if "=(hostNetwork)" in spec:
+                return "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
             return "has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken"
         loop = validate["foreach"][0]
         if "deny" in loop:
             conditions = loop["deny"]["conditions"]["all"]
+            if len(conditions) == 1 and "capabilities" in conditions[0]["key"]:
+                caps = json.dumps(conditions[0]["value"])
+                field = loop["list"].split(" || ", 1)[0].removeprefix("request.")
+                return (
+                    f"!has({field}) || {field}.all(c, !has(c.securityContext) || "
+                    f"!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || "
+                    f"c.securityContext.capabilities.add.all(cap, !(cap in {caps})))"
+                )
             verbs, resources, groups = (json.dumps(condition["value"]) for condition in conditions)
             return (
                 f"!object.rules.exists(r, r.verbs.exists(v, v in {verbs}) && "
